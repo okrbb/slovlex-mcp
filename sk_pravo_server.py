@@ -1,3 +1,4 @@
+from datetime import date
 import os
 import re
 import time
@@ -31,6 +32,22 @@ def _normalizuj_paragraf(paragraf: str) -> str:
     return zhoda.group(1) if zhoda else ""
 
 
+def _normalizuj_datum(datum: str) -> str:
+    """Zmení vstup ako '2025-07-01' alebo '1. 7. 2025' na tvar 'YYYYMMDD'."""
+    cisty = datum.strip()
+    if not cisty:
+        return ""
+    if re.fullmatch(r"\d{8}", cisty):
+        return cisty
+    zhoda_iso = re.fullmatch(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})", cisty)
+    if zhoda_iso:
+        return f"{zhoda_iso.group(1)}{int(zhoda_iso.group(2)):02d}{int(zhoda_iso.group(3)):02d}"
+    zhoda_sk = re.fullmatch(r"(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})", cisty)
+    if zhoda_sk:
+        return f"{zhoda_sk.group(3)}{int(zhoda_sk.group(2)):02d}{int(zhoda_sk.group(1)):02d}"
+    return re.sub(r"\D", "", cisty)
+
+
 def _vycisti_html_element(element) -> str:
     """Odstráni nepodstatné HTML tagy, rozbalí inline odkazy a vráti čistý text po odsekoch."""
     klon = BeautifulSoup(str(element), "html.parser")
@@ -44,7 +61,7 @@ def _vycisti_html_element(element) -> str:
     for biely_znak in ("\xa0", "\u200b", "\u202f", "\ufeff"):
         surovy = surovy.replace(biely_znak, " ")
 
-    # Spojí prípadné zalomenie riadku medzi znakom § a číslom paragrafu (napr. '§\n14' -> '§ 14')
+    # Spojí zalomenie riadku medzi znakom § a číslom paragrafu (napr. '§\n14' -> '§ 14')
     surovy = re.sub(r"§\s*\n\s*(\d+[a-zA-Z]*)", r"§ \1", surovy)
 
     riadky = []
@@ -56,30 +73,8 @@ def _vycisti_html_element(element) -> str:
     return "\n".join(riadky)
 
 
-def _najdi_blok_paragrafu(soup: BeautifulSoup, cislo_par: str) -> str | None:
-    """Vyhľadá HTML blok paragrafu podľa atribútov id alebo name (napr. par14, paragraf-14)."""
-    vzor_id = re.compile(rf"^(?:par|paragraf|p)-?{re.escape(cislo_par)}$", re.IGNORECASE)
-
-    for tag in soup.find_all(attrs={"id": vzor_id}):
-        text = _vycisti_html_element(tag)
-        if len(text) > 40:
-            return text
-        if tag.parent:
-            rodic_text = _vycisti_html_element(tag.parent)
-            if 40 < len(rodic_text) < 25000:
-                return rodic_text
-
-    for tag in soup.find_all(attrs={"name": vzor_id}):
-        if tag.parent:
-            rodic_text = _vycisti_html_element(tag.parent)
-            if 40 < len(rodic_text) < 25000:
-                return rodic_text
-
-    return None
-
-
 def _extrahuj_paragraf_z_textu(text: str, cislo_par: str) -> str | None:
-    """Záložné vyrezanie paragrafu z čistého textu (preskakuje krátke položky v obsahu)."""
+    """Vyreže celý paragraf z čistého textu od jeho nadpisu po začiatok ďalšieho paragrafu."""
     vzor_start = re.compile(
         rf"(?m)^[ \t]*§\s*{re.escape(cislo_par)}(?=\s|$|\.|–|-|:|\()"
     )
@@ -102,9 +97,8 @@ def _extrahuj_paragraf_z_textu(text: str, cislo_par: str) -> str | None:
         if zhoda_koniec:
             kandidat = text[zaciatok : zhoda_start.end() + zhoda_koniec.start()].strip()
         else:
-            kandidat = text[zaciatok : zaciatok + 10000].strip()
+            kandidat = text[zaciatok : zaciatok + 12000].strip()
 
-        # Ak ide o plný text paragrafu (nie len jednoriadkový odkaz v obsahu), vráti ho
         if len(kandidat) > 80:
             return kandidat
         if not najlepsi_vysledok:
@@ -113,11 +107,26 @@ def _extrahuj_paragraf_z_textu(text: str, cislo_par: str) -> str | None:
     return najlepsi_vysledok
 
 
-async def _stiahni_soup(cislo_zakona: str, rok: str) -> tuple[str, BeautifulSoup]:
-    """Stiahne HTML predpisu zo Slov-Lexu (s 24-hodinovou vyrovnávacou pamäťou)."""
+async def _over_staticku_url(client: httpx.AsyncClient, url: str) -> BeautifulSoup | None:
+    """Stiahne statickú HTML stránku zo Slov-Lexu a overí, že obsahuje text predpisu."""
+    try:
+        odpoved = await client.get(url)
+        if odpoved.status_code != 200:
+            return None
+        soup = BeautifulSoup(odpoved.text, "html.parser")
+        if len(_vycisti_html_element(soup)) > 500:
+            return soup
+    except httpx.RequestError:
+        return None
+    return None
+
+
+async def _stiahni_soup(cislo_zakona: str, rok: str, datum_ucinnosti: str = "") -> tuple[str, BeautifulSoup]:
+    """Vyhľadá a stiahne statickú HTML verziu predpisu zo static.slov-lex.sk."""
     cislo = re.sub(r"\D", "", cislo_zakona)
     rok_cisty = re.sub(r"\D", "", rok)
-    kluc = f"{rok_cisty}/{cislo}"
+    datum_cisty = _normalizuj_datum(datum_ucinnosti)
+    kluc = f"{rok_cisty}/{cislo}/{datum_cisty or 'aktualne'}"
     teraz = time.time()
 
     if kluc in _CACHE:
@@ -125,51 +134,114 @@ async def _stiahni_soup(cislo_zakona: str, rok: str) -> tuple[str, BeautifulSoup
         if teraz - cas_ulozenia < CACHE_TTL_SEKUNDY:
             return ulozena_url, ulozeny_soup
 
-    url = f"https://www.slov-lex.sk/ezbierky/pravne-predpisy/SK/ZZ/{rok_cisty}/{cislo}/"
-    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=20.0) as client:
-        odpoved = await client.get(url)
-        odpoved.raise_for_status()
-        finalna_url = str(odpoved.url)
+    base_static = f"https://static.slov-lex.sk/static/SK/ZZ/{rok_cisty}/{cislo}"
+    dnes = date.today().strftime("%Y%m%d")
 
-    soup = BeautifulSoup(odpoved.text, "html.parser")
-    _CACHE[kluc] = (teraz, finalna_url, soup)
-    return finalna_url, soup
+    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=20.0) as client:
+        # 1. Ak je zadaný konkrétny dátum účinnosti, skús priamo jeho statický súbor
+        if datum_cisty:
+            priama_url = f"{base_static}/{datum_cisty}.html"
+            soup = await _over_staticku_url(client, priama_url)
+            if soup:
+                _CACHE[kluc] = (teraz, priama_url, soup)
+                return priama_url, soup
+
+        kandidati_datumy: set[str] = set()
+        kandidati_subory: list[str] = []
+
+        # 2. Prečítaj surový zdrojový kód z www.slov-lex.sk a adresára static.slov-lex.sk
+        zdrojove_url = [
+            f"https://www.slov-lex.sk/ezbierky/pravne-predpisy/SK/ZZ/{rok_cisty}/{cislo}/",
+            f"https://www.slov-lex.sk/pravne-predpisy/SK/ZZ/{rok_cisty}/{cislo}/",
+            f"{base_static}/",
+        ]
+
+        for z_url in zdrojove_url:
+            try:
+                resp = await client.get(z_url)
+                if resp.status_code != 200:
+                    continue
+                raw = resp.text
+
+                # Hľadaj odkazy na static.slov-lex.sk/.../*.html
+                for subor in re.findall(
+                    rf"static/SK/ZZ/{rok_cisty}/{cislo}/([a-zA-Z0-9_.-]+\.html)",
+                    raw,
+                ):
+                    if subor not in kandidati_subory:
+                        kandidati_subory.append(subor)
+
+                # Hľadaj 8-miestne dátumy časových verzií (napr. 20250701)
+                for d in re.findall(r"\b((?:199\d|20[0-3]\d)(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))\b", raw):
+                    if d >= f"{rok_cisty}0101":
+                        kandidati_datumy.add(d)
+            except httpx.RequestError:
+                continue
+
+        # Zoradenie dátumov: najprv platné k dnešnému dňu (od najnovšieho), potom prípadné budúce
+        platne_datumy = sorted([d for d in kandidati_datumy if d <= dnes], reverse=True)
+        buduce_datumy = sorted([d for d in kandidati_datumy if d > dnes])
+
+        kandidati_url: list[str] = []
+        for d in platne_datumy + buduce_datumy:
+            u = f"{base_static}/{d}.html"
+            if u not in kandidati_url:
+                kandidati_url.append(u)
+
+        for subor in kandidati_subory:
+            u = f"{base_static}/{subor}"
+            if u not in kandidati_url:
+                kandidati_url.append(u)
+
+        # Záložné vyhlásené znenie (pre predpisy, ktoré neboli novelizované)
+        vyhlasene_url = f"{base_static}/vyhlasene_znenie.html"
+        if vyhlasene_url not in kandidati_url:
+            kandidati_url.append(vyhlasene_url)
+
+        for test_url in kandidati_url[:15]:
+            soup = await _over_staticku_url(client, test_url)
+            if soup:
+                _CACHE[kluc] = (teraz, test_url, soup)
+                return test_url, soup
+
+    raise RuntimeError(
+        f"Nepodarilo sa automaticky dohľadať statické HTML znenie na {base_static}/. "
+        "Ak poznáš dátum účinnosti poslednej novely, zavolaj nástroj s parametrom datum_ucinnosti='YYYYMMDD'."
+    )
 
 
 @mcp.tool()
-async def nacitaj_paragraf(cislo_zakona: str, rok: str, paragraf: str) -> str:
+async def nacitaj_paragraf(
+    cislo_zakona: str,
+    rok: str,
+    paragraf: str,
+    datum_ucinnosti: str = "",
+) -> str:
     """
-    Stiahne a očistí konkrétny paragraf zákona zo Slov-Lexu do prehľadného textu.
+    Stiahne a očistí konkrétny paragraf zákona zo statického archívu Slov-Lexu.
 
     Args:
         cislo_zakona: Číslo zákona v Zbierke zákonov (napr. "42" alebo "71").
         rok: Rok vydania zákona (napr. "1994" alebo "1967").
         paragraf: Označenie paragrafu (napr. "14" alebo "14a").
+        datum_ucinnosti: Voliteľný dátum časového znenia vo formáte YYYYMMDD (napr. "20250701").
     """
     cislo_par = _normalizuj_paragraf(paragraf)
     if not cislo_par:
         return "Chyba: Zadaj platné označenie paragrafu (napr. '14' alebo '14a')."
 
     try:
-        url, soup = await _stiahni_soup(cislo_zakona, rok)
-    except httpx.HTTPStatusError as e:
-        return f"Predpis {cislo_zakona}/{rok} Z. z. sa nepodarilo načítať (HTTP {e.response.status_code})."
+        url, soup = await _stiahni_soup(cislo_zakona, rok, datum_ucinnosti=datum_ucinnosti)
     except Exception as e:
-        return f"Nepodarilo sa načítať predpis {cislo_zakona}/{rok} Z. z.: {e}"
+        return f"Chyba pri načítaní predpisu {cislo_zakona}/{rok} Z. z.: {e}"
 
-    vysledok = _najdi_blok_paragrafu(soup, cislo_par)
-    if not vysledok:
-        cely_text = _vycisti_html_element(soup)
-        vysledok = _extrahuj_paragraf_z_textu(cely_text, cislo_par)
+    cely_text = _vycisti_html_element(soup)
+    vysledok = _extrahuj_paragraf_z_textu(cely_text, cislo_par)
 
     if not vysledok:
-        cely_text = _vycisti_html_element(soup)
-        ukazka_par = [r for r in cely_text.splitlines() if "§" in r][:8]
         return (
-            f"Paragraf § {cislo_par} sa v predpise {cislo_zakona}/{rok} Z. z. nenašiel.\n"
-            f"Načítaná URL: {url}\n"
-            f"Dĺžka textu stránky: {len(cely_text)} znakov\n"
-            f"Ukážka riadkov so znakom §: {ukazka_par}"
+            f"Paragraf § {cislo_par} sa v načítanom znení predpisu {cislo_zakona}/{rok} Z. z. nenašiel.\n"
+            f"Použitý zdroj: {url}"
         )
 
     nadpis_stranky = soup.title.get_text(strip=True) if soup.title else f"Zákon č. {cislo_zakona}/{rok} Z. z."
@@ -182,14 +254,19 @@ async def nacitaj_paragraf(cislo_zakona: str, rok: str, paragraf: str) -> str:
 
 
 @mcp.tool()
-async def vyhladaj_v_predpise(cislo_zakona: str, rok: str, klucove_slovo: str) -> str:
+async def vyhladaj_v_predpise(
+    cislo_zakona: str,
+    rok: str,
+    klucove_slovo: str,
+    datum_ucinnosti: str = "",
+) -> str:
     """
     Vyhľadá kľúčové slovo v texte zákona na Slov-Lexe a vráti zoznam paragrafov, v ktorých sa nachádza.
     """
     try:
-        url, soup = await _stiahni_soup(cislo_zakona, rok)
+        url, soup = await _stiahni_soup(cislo_zakona, rok, datum_ucinnosti=datum_ucinnosti)
     except Exception as e:
-        return f"Nepodarilo sa načítať predpis {cislo_zakona}/{rok} Z. z.: {e}"
+        return f"Chyba pri načítaní predpisu {cislo_zakona}/{rok} Z. z.: {e}"
 
     cely_text = _vycisti_html_element(soup)
     aktualny_par = "Úvodné ustanovenia"
