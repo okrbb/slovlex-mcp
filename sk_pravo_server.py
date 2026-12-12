@@ -37,10 +37,16 @@ def _vycisti_html_element(element) -> str:
     for sum_tag in klon(["script", "style", "nav", "header", "footer", "noscript", "button", "svg"]):
         sum_tag.decompose()
 
-    for inline in klon.find_all(["a", "span", "strong", "em", "b", "i", "sup", "sub", "u"]):
+    for inline in klon.find_all(["a", "span", "strong", "em", "b", "i", "sup", "sub", "u", "small", "font"]):
         inline.unwrap()
 
-    surovy = klon.get_text(separator="\n").replace("\xa0", " ")
+    surovy = klon.get_text(separator="\n")
+    for biely_znak in ("\xa0", "\u200b", "\u202f", "\ufeff"):
+        surovy = surovy.replace(biely_znak, " ")
+
+    # Spojí prípadné zalomenie riadku medzi znakom § a číslom paragrafu (napr. '§\n14' -> '§ 14')
+    surovy = re.sub(r"§\s*\n\s*(\d+[a-zA-Z]*)", r"§ \1", surovy)
+
     riadky = []
     for riadok in surovy.splitlines():
         upraveny = re.sub(r"[ \t]+", " ", riadok).strip()
@@ -50,29 +56,61 @@ def _vycisti_html_element(element) -> str:
     return "\n".join(riadky)
 
 
+def _najdi_blok_paragrafu(soup: BeautifulSoup, cislo_par: str) -> str | None:
+    """Vyhľadá HTML blok paragrafu podľa atribútov id alebo name (napr. par14, paragraf-14)."""
+    vzor_id = re.compile(rf"^(?:par|paragraf|p)-?{re.escape(cislo_par)}$", re.IGNORECASE)
+
+    for tag in soup.find_all(attrs={"id": vzor_id}):
+        text = _vycisti_html_element(tag)
+        if len(text) > 40:
+            return text
+        if tag.parent:
+            rodic_text = _vycisti_html_element(tag.parent)
+            if 40 < len(rodic_text) < 25000:
+                return rodic_text
+
+    for tag in soup.find_all(attrs={"name": vzor_id}):
+        if tag.parent:
+            rodic_text = _vycisti_html_element(tag.parent)
+            if 40 < len(rodic_text) < 25000:
+                return rodic_text
+
+    return None
+
+
 def _extrahuj_paragraf_z_textu(text: str, cislo_par: str) -> str | None:
-    """Záložné vyrezanie paragrafu z čistého textu od jeho nadpisu po začiatok ďalšieho paragrafu."""
-    vzor_start = re.compile(rf"(?m)^§\s*{re.escape(cislo_par)}(?=\s|$|\.)")
-    zhoda_start = vzor_start.search(text)
-    if not zhoda_start:
-        return None
-
-    zaciatok = zhoda_start.start()
-    zvysok = text[zhoda_start.end():]
-
+    """Záložné vyrezanie paragrafu z čistého textu (preskakuje krátke položky v obsahu)."""
+    vzor_start = re.compile(
+        rf"(?m)^[ \t]*§\s*{re.escape(cislo_par)}(?=\s|$|\.|–|-|:|\()"
+    )
     vzor_koniec = re.compile(
-        r"(?m)^(?:"
+        r"(?m)^[ \t]*(?:"
         r"§\s*\d+[a-zA-Z]*|"
         r"Čl\.\s*[IVXLCDM\d]+|"
         r"(?:PRVÁ|DRUHÁ|TRETIA|ŠTVRTÁ|PIATA|ŠIESTA|SIEDMA|ÔSMA|DEVIATA|DESIATA)\s+ČASŤ|"
         r"Príloha\s+č\."
-        r")(?=\s|$|\.)"
+        r")(?=\s|$|\.|–|-|:|\()"
     )
-    zhoda_koniec = vzor_koniec.search(zvysok)
 
-    if zhoda_koniec:
-        return text[zaciatok : zhoda_start.end() + zhoda_koniec.start()].strip()
-    return text[zaciatok : zaciatok + 8000].strip()
+    najlepsi_vysledok: str | None = None
+
+    for zhoda_start in vzor_start.finditer(text):
+        zaciatok = zhoda_start.start()
+        zvysok = text[zhoda_start.end():]
+        zhoda_koniec = vzor_koniec.search(zvysok)
+
+        if zhoda_koniec:
+            kandidat = text[zaciatok : zhoda_start.end() + zhoda_koniec.start()].strip()
+        else:
+            kandidat = text[zaciatok : zaciatok + 10000].strip()
+
+        # Ak ide o plný text paragrafu (nie len jednoriadkový odkaz v obsahu), vráti ho
+        if len(kandidat) > 80:
+            return kandidat
+        if not najlepsi_vysledok:
+            najlepsi_vysledok = kandidat
+
+    return najlepsi_vysledok
 
 
 async def _stiahni_soup(cislo_zakona: str, rok: str) -> tuple[str, BeautifulSoup]:
@@ -91,10 +129,11 @@ async def _stiahni_soup(cislo_zakona: str, rok: str) -> tuple[str, BeautifulSoup
     async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=20.0) as client:
         odpoved = await client.get(url)
         odpoved.raise_for_status()
+        finalna_url = str(odpoved.url)
 
     soup = BeautifulSoup(odpoved.text, "html.parser")
-    _CACHE[kluc] = (teraz, url, soup)
-    return url, soup
+    _CACHE[kluc] = (teraz, finalna_url, soup)
+    return finalna_url, soup
 
 
 @mcp.tool()
@@ -118,17 +157,19 @@ async def nacitaj_paragraf(cislo_zakona: str, rok: str, paragraf: str) -> str:
     except Exception as e:
         return f"Nepodarilo sa načítať predpis {cislo_zakona}/{rok} Z. z.: {e}"
 
-    blok_par = soup.find(id=re.compile(rf"^paragraf-{re.escape(cislo_par)}$", re.IGNORECASE))
-    if blok_par:
-        vysledok = _vycisti_html_element(blok_par)
-    else:
+    vysledok = _najdi_blok_paragrafu(soup, cislo_par)
+    if not vysledok:
         cely_text = _vycisti_html_element(soup)
         vysledok = _extrahuj_paragraf_z_textu(cely_text, cislo_par)
 
     if not vysledok:
+        cely_text = _vycisti_html_element(soup)
+        ukazka_par = [r for r in cely_text.splitlines() if "§" in r][:8]
         return (
             f"Paragraf § {cislo_par} sa v predpise {cislo_zakona}/{rok} Z. z. nenašiel.\n"
-            f"Over predpis priamo na: {url}"
+            f"Načítaná URL: {url}\n"
+            f"Dĺžka textu stránky: {len(cely_text)} znakov\n"
+            f"Ukážka riadkov so znakom §: {ukazka_par}"
         )
 
     nadpis_stranky = soup.title.get_text(strip=True) if soup.title else f"Zákon č. {cislo_zakona}/{rok} Z. z."
