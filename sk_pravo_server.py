@@ -9,10 +9,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 SECRET_TOKEN = os.environ.get("MCP_SECRET_TOKEN", "").strip()
 
-mcp = MCPServer(
-    "SlovLexPravo",
-    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-)
+mcp = MCPServer("SlovLexPravo")
 
 HEADERS = {
     "User-Agent": (
@@ -205,7 +202,11 @@ class ChranenaMCPAplikacia:
         await self.asgi_app(upraveny_scope, receive, send)
 
 
-app = ChranenaMCPAplikacia(mcp.streamable_http_app(), SECRET_TOKEN)
+mcp_asgi = mcp.streamable_http_app(
+    stateless_http=True,
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+app = ChranenaMCPAplikacia(mcp_asgi, SECRET_TOKEN)
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
