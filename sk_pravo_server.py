@@ -54,6 +54,10 @@ def _vycisti_html_element(element) -> str:
     for sum_tag in klon(["script", "style", "nav", "header", "footer", "noscript", "button", "svg"]):
         sum_tag.decompose()
 
+    # Odstráni obsah (div.obsah) – obsahuje len označenia odsekov bez textu a zhadzoval by extrakciu paragrafu
+    for obsah in klon.select("div.obsah, .index_element"):
+        obsah.decompose()
+
     for inline in klon.find_all(["a", "span", "strong", "em", "b", "i", "sup", "sub", "u", "small", "font"]):
         inline.unwrap()
 
